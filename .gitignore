@@ -1,0 +1,50 @@
+# ==============================
+# Environment variables / secrets
+# ==============================
+.env
+.env.*
+!.env.example
+
+# ==============================
+# Python virtual environments
+# ==============================
+.venv/
+venv/
+env/
+
+# ==============================
+# Python cache files
+# ==============================
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# ==============================
+# Testing / coverage
+# ==============================
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ==============================
+# Project generated data
+# ==============================
+repositories/
+data/
+
+# ==============================
+# Node / frontend
+# ==============================
+node_modules/
+.next/
+dist/
+build/
+
+# ==============================
+# Editor / OS files
+# ==============================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
