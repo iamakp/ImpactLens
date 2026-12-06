@@ -2,7 +2,10 @@ import os
 import requests
 import streamlit as st
 
-API_BASE = os.getenv("IMPACTLENS_API_URL", "http://127.0.0.1:8000").rstrip("/")
+API_BASE = os.getenv(
+    "IMPACTLENS_API_URL",
+    "https://impactlens-api-jd0k.onrender.com"
+).rstrip("/")
 TIMEOUT = 300
 
 def api_get(path):
