@@ -1,5 +1,8 @@
-
 from pydantic import BaseModel
+
+
+class DependencyGraphRequest(BaseModel):
+    repository_id: str
 
 
 class DependencyEdge(BaseModel):
