@@ -1,4 +1,4 @@
-```python
+
 from app.modules.impact_analysis.analyzer import analyze_impact
 
 
