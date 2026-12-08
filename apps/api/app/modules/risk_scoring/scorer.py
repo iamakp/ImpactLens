@@ -70,4 +70,3 @@ def calculate_risk(
         "important_files": important_files,
         "explanation": explanation,
     }
-```
