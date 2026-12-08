@@ -19,6 +19,16 @@ It helps developers understand the possible impact of code modifications before 
 
 ---
 
+## 🚀 Live Demo
+
+Explore the deployed ImpactLens application:
+
+- **Frontend Dashboard:** [Launch ImpactLens](https://impactlens-ai-dashboard.streamlit.app/)
+- **Backend API:** [ImpactLens API](https://impactlens-api-jd0k.onrender.com)
+- **API Documentation:** [Swagger UI](https://impactlens-api-jd0k.onrender.com/docs)
+
+> Note: The free Render backend may take some time to wake up after inactivity.
+
 ## 🏗️ Project Architecture
 
 ```text
