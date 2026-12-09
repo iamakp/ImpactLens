@@ -1,88 +1,303 @@
 import ast
-import re
-from pathlib import Path
+from importlib.util import resolve_name
+from pathlib import Path, PurePosixPath
 
-IGNORED = {".git", ".venv", "venv", "__pycache__", "node_modules", ".tox"}
+
+IGNORED = {
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "node_modules",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+}
+
+IGNORED_TEST_FILES = {
+    "init.py",
+    "__init__.py",
+    "conftest.py",
+}
+
+
+def _normalise_path(value: str) -> PurePosixPath:
+    return PurePosixPath(str(value).replace("\\", "/"))
+
 
 def _module_name(path: str) -> str:
-    value = Path(path).with_suffix("").as_posix().replace("/", ".")
-    return value.removesuffix(".__init__")
+    parts = list(_normalise_path(path).with_suffix("").parts)
 
-def _read_imports(path: Path) -> set[str]:
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+
+    return ".".join(parts)
+
+
+def _read_tree(path: Path):
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        return ast.parse(source)
     except (OSError, UnicodeDecodeError, SyntaxError):
-        return set()
-    found = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            found.update(a.name for a in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            found.add(node.module)
-    return found
+        return None
 
-def prioritize_tests(repository_path: str, changed_files: list[str]) -> dict:
+
+def _read_imports(path: Path, relative_path: PurePosixPath) -> set[str]:
+    tree = _read_tree(path)
+
+    if tree is None:
+        return set()
+
+    imports = set()
+
+    package = ".".join(
+        relative_path.with_suffix("").parts[:-1]
+    )
+
+    for node in ast.walk(tree):
+
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(alias.name)
+
+        elif isinstance(node, ast.ImportFrom):
+            base_module = node.module or ""
+
+            if node.level:
+                try:
+                    base_module = resolve_name(
+                        "." * node.level + base_module,
+                        package,
+                    )
+                except (ImportError, ValueError):
+                    continue
+
+            if base_module:
+                imports.add(base_module)
+
+            for alias in node.names:
+                if alias.name != "*":
+                    full_name = (
+                        f"{base_module}.{alias.name}"
+                        if base_module
+                        else alias.name
+                    )
+                    imports.add(full_name)
+
+    return imports
+
+
+def _contains_test_function(tree) -> bool:
+    if tree is None:
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                return True
+
+    return False
+
+
+def _is_test_file(path: Path, relative_path: PurePosixPath) -> bool:
+    name = path.name.lower()
+
+    if name in IGNORED_TEST_FILES:
+        return False
+
+    if name.startswith("test_") or name.endswith("_test.py"):
+        return True
+
+    tree = _read_tree(path)
+
+    return _contains_test_function(tree)
+
+
+def _test_module_parts(relative_path: PurePosixPath) -> tuple[str, ...]:
+    parts = list(relative_path.parts)
+
+    if "tests" in parts:
+        index = parts.index("tests")
+        parts = parts[index + 1:]
+
+    if not parts:
+        return ()
+
+    filename = parts[-1]
+    stem = PurePosixPath(filename).stem
+
+    if stem.startswith("test_"):
+        stem = stem[5:]
+    elif stem.endswith("_test"):
+        stem = stem[:-5]
+
+    if stem in {"init", "__init__", "conftest"}:
+        return ()
+
+    parts[-1] = stem
+
+    return tuple(part.lower() for part in parts if part)
+
+
+def _path_matches_changed_module(
+    test_path: PurePosixPath,
+    changed_module: str,
+) -> bool:
+
+    test_parts = _test_module_parts(test_path)
+
+    changed_parts = tuple(
+        part.lower()
+        for part in changed_module.split(".")
+        if part
+    )
+
+    if not test_parts or not changed_parts:
+        return False
+
+    if len(test_parts) > len(changed_parts):
+        return False
+
+    return changed_parts[-len(test_parts):] == test_parts
+
+
+def _import_matches_changed_module(
+    imports: set[str],
+    changed_module: str,
+) -> bool:
+
+    for imported in imports:
+        if imported == changed_module:
+            return True
+
+        if imported.startswith(changed_module + "."):
+            return True
+
+    return False
+
+
+def prioritize_tests(
+    repository_path: str,
+    changed_files: list[str],
+) -> dict:
+
     root = Path(repository_path).resolve()
-    if not root.exists():
+
+    if not root.is_dir():
         raise FileNotFoundError(repository_path)
 
     safe_changed = []
-    for item in changed_files:
-        candidate = (root / item).resolve()
-        if root not in candidate.parents or not candidate.is_file():
-            continue
-        safe_changed.append(Path(item).as_posix())
 
-    changed_modules = {_module_name(p) for p in safe_changed}
-    changed_stems = {Path(p).stem.lower() for p in safe_changed}
-    tests = []
-    for path in root.rglob("*.py"):
-        rel = path.relative_to(root)
-        if any(part in IGNORED for part in rel.parts):
+    for item in changed_files:
+        relative_input = _normalise_path(item)
+        candidate = (root / Path(*relative_input.parts)).resolve()
+
+        try:
+            candidate.relative_to(root)
+        except ValueError:
             continue
-        name = path.name.lower()
-        if name.startswith("test_") or name.endswith("_test.py") or "tests" in rel.parts:
-            tests.append(path)
+
+        if candidate.is_file() and candidate.suffix == ".py":
+            safe_changed.append(
+                candidate.relative_to(root).as_posix()
+            )
+
+    if not safe_changed:
+        return {
+            "total_tests_found": 0,
+            "recommendations": [],
+            "note": "No valid changed Python files were provided.",
+        }
+
+    changed_modules = {
+        _module_name(path)
+        for path in safe_changed
+    }
+
+    changed_modules.discard("")
+
+    test_files = []
+
+    for path in root.rglob("*.py"):
+
+        relative = PurePosixPath(
+            path.relative_to(root).as_posix()
+        )
+
+        if any(part in IGNORED for part in relative.parts):
+            continue
+
+        if _is_test_file(path, relative):
+            test_files.append((path, relative))
 
     recommendations = []
-    for test in sorted(tests):
-        rel = test.relative_to(root).as_posix()
-        imports = _read_imports(test)
-        score, reasons = 0, []
 
-        test_stem = test.stem.lower()
-        for stem in changed_stems:
-            if stem and (stem in test_stem or test_stem.removeprefix("test_") == stem):
-                score += 60
-                reasons.append(f"Test filename matches changed module '{stem}'.")
+    for test, relative in sorted(
+        test_files,
+        key=lambda item: item[1].as_posix(),
+    ):
 
-        for module in changed_modules:
-            if any(imp == module or imp.startswith(module + ".") or module.startswith(imp + ".") for imp in imports):
-                score += 45
-                reasons.append(f"Test imports or references changed module '{module}'.")
+        imports = _read_imports(test, relative)
 
-        # Common test naming convention: test_<module>.py
-        if any(test_stem in {"test_" + s, s + "_test"} for s in changed_stems):
-            score += 30
-            reasons.append("Test filename follows the changed module's test naming convention.")
+        score = 0
+        reasons = []
 
-        if score == 0:
-            # Keep unrelated tests visible, but rank them lower.
-            score = 10
-            reasons.append("No direct relationship detected; consider running in the full suite.")
+        for changed_module in sorted(changed_modules):
+
+            if _import_matches_changed_module(
+                imports,
+                changed_module,
+            ):
+                score += 85
+                reasons.append(
+                    f"Test directly imports changed module '{changed_module}'."
+                )
+
+            elif _path_matches_changed_module(
+                relative,
+                changed_module,
+            ):
+                score += 65
+                reasons.append(
+                    f"Test path matches changed module '{changed_module}'."
+                )
 
         score = min(score, 100)
-        priority = "High" if score >= 60 else "Medium" if score >= 30 else "Low"
+
+        if score == 0:
+            score = 10
+            reasons.append(
+                "No direct relationship detected; "
+                "consider running in the full test suite."
+            )
+
+        if score >= 60:
+            priority = "High"
+        elif score >= 30:
+            priority = "Medium"
+        else:
+            priority = "Low"
+
         recommendations.append({
-            "test_file": rel,
+            "test_file": relative.as_posix(),
             "priority": priority,
             "score": score,
             "reasons": reasons,
         })
 
-    recommendations.sort(key=lambda x: (-x["score"], x["test_file"]))
+    recommendations.sort(
+        key=lambda item: (
+            -item["score"],
+            item["test_file"],
+        )
+    )
+
     return {
         "total_tests_found": len(recommendations),
         "recommendations": recommendations,
-        "note": "Static recommendation based on test filenames and Python imports. Tests are not executed by this endpoint.",
+        "note": (
+            "Static recommendation based on test filenames, "
+            "Python imports, and module paths. "
+            "Tests are not executed by this endpoint."
+        ),
     }
