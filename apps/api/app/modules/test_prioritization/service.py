@@ -20,6 +20,8 @@ IGNORED_TEST_FILES = {
     "conftest.py",
 }
 
+SOURCE_ROOTS = {"src", "lib"}
+
 
 def _normalise_path(value: str) -> PurePosixPath:
     return PurePosixPath(str(value).replace("\\", "/"))
@@ -27,6 +29,9 @@ def _normalise_path(value: str) -> PurePosixPath:
 
 def _module_name(path: str) -> str:
     parts = list(_normalise_path(path).with_suffix("").parts)
+
+    if parts and parts[0] in SOURCE_ROOTS:
+        parts.pop(0)
 
     if parts and parts[-1] == "__init__":
         parts.pop()
@@ -36,13 +41,16 @@ def _module_name(path: str) -> str:
 
 def _read_tree(path: Path):
     try:
-        source = path.read_text(encoding="utf-8")
-        return ast.parse(source)
+        return ast.parse(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, SyntaxError):
         return None
 
 
-def _read_imports(path: Path, relative_path: PurePosixPath) -> set[str]:
+def _read_imports(
+    path: Path,
+    relative_path: PurePosixPath,
+) -> set[str]:
+
     tree = _read_tree(path)
 
     if tree is None:
@@ -50,9 +58,8 @@ def _read_imports(path: Path, relative_path: PurePosixPath) -> set[str]:
 
     imports = set()
 
-    package = ".".join(
-        relative_path.with_suffix("").parts[:-1]
-    )
+    current_module = _module_name(relative_path.as_posix())
+    package = current_module.rpartition(".")[0]
 
     for node in ast.walk(tree):
 
@@ -61,6 +68,7 @@ def _read_imports(path: Path, relative_path: PurePosixPath) -> set[str]:
                 imports.add(alias.name)
 
         elif isinstance(node, ast.ImportFrom):
+
             base_module = node.module or ""
 
             if node.level:
@@ -76,44 +84,116 @@ def _read_imports(path: Path, relative_path: PurePosixPath) -> set[str]:
                 imports.add(base_module)
 
             for alias in node.names:
+
                 if alias.name != "*":
                     full_name = (
                         f"{base_module}.{alias.name}"
                         if base_module
                         else alias.name
                     )
+
                     imports.add(full_name)
 
     return imports
 
 
-def _contains_test_function(tree) -> bool:
-    if tree is None:
-        return False
+def _build_package_exports(root: Path) -> dict[str, str]:
+    """
+    Maps public package imports to their internal modules.
 
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("test_"):
-                return True
+    Example:
+    flask.Flask -> flask.app.Flask
+    """
 
-    return False
+    exports = {}
+
+    for init_file in root.rglob("__init__.py"):
+
+        relative = PurePosixPath(
+            init_file.relative_to(root).as_posix()
+        )
+
+        if any(part in IGNORED for part in relative.parts):
+            continue
+
+        package = _module_name(relative.as_posix())
+
+        if not package:
+            continue
+
+        tree = _read_tree(init_file)
+
+        if tree is None:
+            continue
+
+        for node in ast.walk(tree):
+
+            if not isinstance(node, ast.ImportFrom):
+                continue
+
+            base_module = node.module or ""
+
+            if node.level:
+                try:
+                    base_module = resolve_name(
+                        "." * node.level + base_module,
+                        package,
+                    )
+                except (ImportError, ValueError):
+                    continue
+
+            if not base_module:
+                continue
+
+            for alias in node.names:
+
+                if alias.name == "*":
+                    continue
+
+                public_name = alias.asname or alias.name
+
+                public_path = f"{package}.{public_name}"
+                internal_path = f"{base_module}.{alias.name}"
+
+                exports[public_path] = internal_path
+
+    return exports
 
 
-def _is_test_file(path: Path, relative_path: PurePosixPath) -> bool:
+def _resolve_export(
+    imported: str,
+    exports: dict[str, str],
+) -> str:
+
+    visited = set()
+    current = imported
+
+    while current in exports and current not in visited:
+        visited.add(current)
+        current = exports[current]
+
+    return current
+
+
+def _is_test_file(path: Path) -> bool:
+
     name = path.name.lower()
 
     if name in IGNORED_TEST_FILES:
         return False
 
-    if name.startswith("test_") or name.endswith("_test.py"):
-        return True
+    # Only accept standard test filenames.
+    # Do not classify application methods such as test_client as tests.
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+    )
 
-    tree = _read_tree(path)
 
-    return _contains_test_function(tree)
+def _test_module_parts(
+    relative_path: PurePosixPath,
+) -> tuple[str, ...]:
 
-
-def _test_module_parts(relative_path: PurePosixPath) -> tuple[str, ...]:
     parts = list(relative_path.parts)
 
     if "tests" in parts:
@@ -123,11 +203,11 @@ def _test_module_parts(relative_path: PurePosixPath) -> tuple[str, ...]:
     if not parts:
         return ()
 
-    filename = parts[-1]
-    stem = PurePosixPath(filename).stem
+    stem = PurePosixPath(parts[-1]).stem
 
     if stem.startswith("test_"):
         stem = stem[5:]
+
     elif stem.endswith("_test"):
         stem = stem[:-5]
 
@@ -164,13 +244,17 @@ def _path_matches_changed_module(
 def _import_matches_changed_module(
     imports: set[str],
     changed_module: str,
+    exports: dict[str, str],
 ) -> bool:
 
     for imported in imports:
-        if imported == changed_module:
+
+        resolved = _resolve_export(imported, exports)
+
+        if resolved == changed_module:
             return True
 
-        if imported.startswith(changed_module + "."):
+        if resolved.startswith(changed_module + "."):
             return True
 
     return False
@@ -189,8 +273,11 @@ def prioritize_tests(
     safe_changed = []
 
     for item in changed_files:
+
         relative_input = _normalise_path(item)
-        candidate = (root / Path(*relative_input.parts)).resolve()
+        candidate = (
+            root / Path(*relative_input.parts)
+        ).resolve()
 
         try:
             candidate.relative_to(root)
@@ -216,6 +303,8 @@ def prioritize_tests(
 
     changed_modules.discard("")
 
+    package_exports = _build_package_exports(root)
+
     test_files = []
 
     for path in root.rglob("*.py"):
@@ -227,7 +316,7 @@ def prioritize_tests(
         if any(part in IGNORED for part in relative.parts):
             continue
 
-        if _is_test_file(path, relative):
+        if _is_test_file(path):
             test_files.append((path, relative))
 
     recommendations = []
@@ -247,17 +336,23 @@ def prioritize_tests(
             if _import_matches_changed_module(
                 imports,
                 changed_module,
+                package_exports,
             ):
+
                 score += 85
+
                 reasons.append(
-                    f"Test directly imports changed module '{changed_module}'."
+                    f"Test imports the changed module '{changed_module}' "
+                    "directly or through its public package."
                 )
 
             elif _path_matches_changed_module(
                 relative,
                 changed_module,
             ):
+
                 score += 65
+
                 reasons.append(
                     f"Test path matches changed module '{changed_module}'."
                 )
@@ -266,6 +361,7 @@ def prioritize_tests(
 
         if score == 0:
             score = 10
+
             reasons.append(
                 "No direct relationship detected; "
                 "consider running in the full test suite."
@@ -273,8 +369,10 @@ def prioritize_tests(
 
         if score >= 60:
             priority = "High"
+
         elif score >= 30:
             priority = "Medium"
+
         else:
             priority = "Low"
 
@@ -297,7 +395,7 @@ def prioritize_tests(
         "recommendations": recommendations,
         "note": (
             "Static recommendation based on test filenames, "
-            "Python imports, and module paths. "
+            "Python imports, and package relationships. "
             "Tests are not executed by this endpoint."
         ),
     }
